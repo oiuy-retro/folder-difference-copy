@@ -609,14 +609,15 @@ namespace FolderDiffCopy
         public static List<IShellItem> Children(IShellItem folder)
         {
             // Shell.Application is what listed this phone before. Try it first.
+            Exception lastError = null;
             List<IShellItem> viaApp = null;
             try { viaApp = ChildrenByShellApp(folder); }
-            catch (Exception) { viaApp = null; }
+            catch (Exception ex) { viaApp = null; lastError = ex; }
             if (viaApp != null && viaApp.Count > 0) return viaApp;
 
             List<IShellItem> viaFolder = null;
             try { viaFolder = ChildrenByShellFolder(folder); }
-            catch (Exception) { viaFolder = null; }
+            catch (Exception ex) { viaFolder = null; lastError = ex; }
             if (viaFolder != null && viaFolder.Count > 0)
             {
                 ReleaseList(viaApp);
@@ -625,7 +626,7 @@ namespace FolderDiffCopy
 
             List<IShellItem> viaItems = null;
             try { viaItems = ChildrenByEnumItems(folder); }
-            catch (Exception) { viaItems = null; }
+            catch (Exception ex) { viaItems = null; lastError = ex; }
             if (viaItems != null && viaItems.Count > 0)
             {
                 ReleaseList(viaApp);
@@ -635,6 +636,9 @@ namespace FolderDiffCopy
             if (viaApp != null) return viaApp;
             if (viaFolder != null) return viaFolder;
             if (viaItems != null) return viaItems;
+            // Every way of listing failed, so the folder can't be told apart from an empty
+            // one. Report it, so the scan counts the folder as not fully read.
+            if (lastError != null) throw lastError;
             return new List<IShellItem>();
         }
 
@@ -833,7 +837,9 @@ namespace FolderDiffCopy
         {
             IShellItem relative = RelativeChild(folder, name);
             if (relative != null) return relative;
-            List<IShellItem> children = Children(folder);
+            List<IShellItem> children;
+            try { children = Children(folder); }
+            catch (Exception) { return null; }
             IShellItem match = null;
             foreach (IShellItem child in children)
             {
@@ -865,7 +871,14 @@ namespace FolderDiffCopy
             }
             catch (Exception ex)
             {
-                if (files.Count > 0 || dirs.Count > 0 || status.Cancel) return;
+                if (status.Cancel) return;
+                if (files.Count > 0 || dirs.Count > 0)
+                {
+                    // Part of the folder was listed before the error. Keep it, but don't
+                    // write into this side, since a newer copy may be among what was missed.
+                    NoteIncomplete(status, countAsA, ex);
+                    return;
+                }
                 if (PhoneErrors.Describe(ex) == PhoneErrors.Unplugged)
                 {
                     ForgetTree(tree);
@@ -884,17 +897,28 @@ namespace FolderDiffCopy
                 }
                 catch (Exception ex)
                 {
-                    if (files.Count > 0 || dirs.Count > 0 || status.Cancel) return;
+                    if (status.Cancel) return;
                     if (PhoneErrors.Describe(ex) == PhoneErrors.Unplugged)
                     {
                         ForgetTree(tree);
                         throw;
                     }
+                    // The listing failed part way or at the start, so what was found (maybe
+                    // nothing) is not the whole folder.
+                    NoteIncomplete(status, countAsA, ex);
+                    return;
                 }
             }
             if (files.Count > 0 || dirs.Count > 0 || status.Cancel) return;
             if (opened || root != null) return;
             throw new PhoneException(PhoneErrors.CannotReach);
+        }
+
+        static void NoteIncomplete(ScanStatus status, bool countAsA, Exception ex)
+        {
+            status.Unreadable++;
+            if (status.FirstProblem == null) status.FirstProblem = PhoneErrors.Describe(ex);
+            status.MarkIncomplete(countAsA, "");
         }
 
         static bool OnUiThread()
@@ -1194,9 +1218,27 @@ namespace FolderDiffCopy
                     continue;
                 }
                 PhoneEntry entry = new PhoneEntry();
-                try { entry.Size = Convert.ToInt64(ShellGet(fi, "Size")); }
-                catch { entry.Size = 0; }
+                // The shell item's properties give a 64-bit size and the modified time.
+                // FolderItem.Size is only 32 bits (files of 2 GB or more read wrong) and
+                // has no time, so it is the fallback.
+                long metaSize = -1;
+                long metaTime = 0;
+                if (live != null)
+                {
+                    try { ReadMeta(live, out metaSize, out metaTime); }
+                    catch (Exception) { metaSize = -1; metaTime = 0; }
+                }
+                if (metaSize >= 0)
+                {
+                    entry.Size = metaSize;
+                }
+                else
+                {
+                    try { entry.Size = Convert.ToInt64(ShellGet(fi, "Size")); }
+                    catch { entry.Size = 0; }
+                }
                 if (entry.Size < 0) entry.Size = 0;
+                entry.WriteTime = metaTime;
                 entry.Item = path;
                 entry.Live = live;
                 files[rel] = entry;
@@ -1216,9 +1258,10 @@ namespace FolderDiffCopy
             }
             catch (Exception ex)
             {
-                if (relDir.Length == 0) return;
+                if (relDir.Length == 0) throw;
                 status.Unreadable++;
                 if (status.FirstProblem == null) status.FirstProblem = PhoneErrors.Describe(ex);
+                status.MarkIncomplete(countAsA, relDir);
                 return;
             }
             var folders = new List<KeyValuePair<string, IShellItem>>();
@@ -1943,6 +1986,14 @@ namespace FolderDiffCopy
                 return result;
             }
 
+            // Unfinished copies from an earlier run: '<name>.fdc-dir' folders on this PC
+            // (phone to PC) and '<name>.fdc-part' files on the phone (PC to phone). Each only
+            // counts when the other side has '<name>'; anything else is left alone.
+            List<string> folderLeftoversA = treeA == null ? TakeFolderLeftovers(dirsA, filesA, filesB) : new List<string>();
+            List<string> folderLeftoversB = treeB == null ? TakeFolderLeftovers(dirsB, filesB, filesA) : new List<string>();
+            if (treeA != null) KeepMatchingLeftovers(treeA, filesB);
+            if (treeB != null) KeepMatchingLeftovers(treeB, filesA);
+
             int unchanged;
             List<PlannedCopy> plan = Plan(filesA, filesB, bothWays, out unchanged);
             result.Unchanged = unchanged;
@@ -1953,6 +2004,7 @@ namespace FolderDiffCopy
                 else
                     result.Jobs.Add(MakeJob(copy, a, rootA, treeA, filesA, b, rootB, treeB, dirsB, filesB, bothWays));
             }
+            Diff.HoldBackIncomplete(result.Jobs, status);
             result.Jobs.Sort(delegate(FileJob x, FileJob y)
             {
                 return string.Compare(x.RelativePath, y.RelativePath, StringComparison.OrdinalIgnoreCase);
@@ -1960,6 +2012,8 @@ namespace FolderDiffCopy
 
             if (writeFolders)
             {
+                result.LeftoversRemoved += RemoveFolderLeftovers(rootB, folderLeftoversB);
+                if (bothWays) result.LeftoversRemoved += RemoveFolderLeftovers(rootA, folderLeftoversA);
                 if (treeB != null) RemoveLeftovers(treeB, status, result);
                 if (bothWays && treeA != null) RemoveLeftovers(treeA, status, result);
                 if (result.Cancelled) return result;
@@ -2102,6 +2156,84 @@ namespace FolderDiffCopy
             return false;
         }
 
+        public const string FolderSuffix = ".fdc-dir";
+
+        // A phone to PC copy lands in '<name>.fdc-dir' before it is moved into place. Such a
+        // folder left by an earlier run holds at most the one file '<name>' and has no
+        // folders inside. It only counts when the other side has '<name>' at the same place.
+        // Matching folders and their file are taken out of dirs and files and returned.
+        internal static List<string> TakeFolderLeftovers(HashSet<string> dirs, Dictionary<string, PhoneEntry> files, Dictionary<string, PhoneEntry> otherSide)
+        {
+            var found = new List<string>();
+            foreach (string dir in dirs)
+            {
+                if (dir.Length <= FolderSuffix.Length) continue;
+                if (!dir.EndsWith(FolderSuffix, StringComparison.OrdinalIgnoreCase)) continue;
+                string original = dir.Substring(0, dir.Length - FolderSuffix.Length);
+                if (original.EndsWith("\\")) continue;
+                if (!otherSide.ContainsKey(original)) continue;
+                string inside = dir + "\\";
+                string expected = inside + original.Substring(original.LastIndexOf('\\') + 1);
+                bool onlyTheCopy = true;
+                foreach (string other in dirs)
+                {
+                    if (other.StartsWith(inside, StringComparison.OrdinalIgnoreCase)) { onlyTheCopy = false; break; }
+                }
+                if (!onlyTheCopy) continue;
+                foreach (string file in files.Keys)
+                {
+                    if (file.StartsWith(inside, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(file, expected, StringComparison.OrdinalIgnoreCase))
+                    {
+                        onlyTheCopy = false;
+                        break;
+                    }
+                }
+                if (onlyTheCopy) found.Add(dir);
+            }
+            foreach (string dir in found)
+            {
+                dirs.Remove(dir);
+                string original = dir.Substring(0, dir.Length - FolderSuffix.Length);
+                files.Remove(dir + "\\" + original.Substring(original.LastIndexOf('\\') + 1));
+            }
+            return found;
+        }
+
+        static int RemoveFolderLeftovers(string root, List<string> leftovers)
+        {
+            int removed = 0;
+            if (root == null) return 0;
+            foreach (string rel in leftovers)
+            {
+                string full = Native.ToExtended(Diff.Join(root, rel));
+                try
+                {
+                    string folderName = rel.Substring(rel.LastIndexOf('\\') + 1);
+                    string fileName = folderName.Substring(0, folderName.Length - FolderSuffix.Length);
+                    Native.DeleteQuiet(Diff.Join(full, fileName));
+                    Directory.Delete(Native.Pretty(full), false);
+                }
+                catch
+                {
+                }
+                if (!Native.DirExists(full)) removed++;
+            }
+            return removed;
+        }
+
+        // Only a '<name>.fdc-part' whose '<name>' is on the PC side is an unfinished copy.
+        // Any other file with that ending is the user's own and stays on the phone.
+        internal static void KeepMatchingLeftovers(PhoneTree tree, Dictionary<string, PhoneEntry> otherSide)
+        {
+            tree.Leftovers.RemoveAll(delegate(string rel)
+            {
+                if (rel.Length <= PhoneShell.PartSuffix.Length) return true;
+                string original = rel.Substring(0, rel.Length - PhoneShell.PartSuffix.Length);
+                return !otherSide.ContainsKey(original);
+            });
+        }
+
         // Deletes '.fdc-part' files left on the phone when an earlier copy was cut off.
         static void RemoveLeftovers(PhoneTree tree, ScanStatus status, CompareResult result)
         {
@@ -2197,7 +2329,7 @@ namespace FolderDiffCopy
             string destPretty = Native.Pretty(job.DestPath);
             string parentPretty = Native.Pretty(Native.Parent(job.DestPath));
             string destName = Path.GetFileName(destPretty);
-            string tempDir = Path.Combine(parentPretty, destName + ".fdc-dir");
+            string tempDir = Path.Combine(parentPretty, destName + PhoneDiff.FolderSuffix);
             bool committed = false;
             IShellItem item = null;
             IShellItem destFolder = null;

@@ -165,6 +165,37 @@ namespace FolderDiffCopy
         public volatile int Links;
         public volatile int Unreadable;
         public string FirstProblem;
+
+        // Folders whose listing failed or stopped part way, per side. Files the other side
+        // has there are not copied in, since the scan may have missed a newer copy.
+        readonly object incompleteGate = new object();
+        readonly HashSet<string> incompleteA = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> incompleteB = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public void MarkIncomplete(bool sideA, string relDir)
+        {
+            lock (incompleteGate) (sideA ? incompleteA : incompleteB).Add(relDir ?? "");
+        }
+
+        // True when the folder holding rel, or any folder above it, was not fully read.
+        public bool IsIncomplete(bool sideA, string rel)
+        {
+            lock (incompleteGate)
+            {
+                HashSet<string> set = sideA ? incompleteA : incompleteB;
+                if (set.Count == 0) return false;
+                if (set.Contains("")) return true;
+                if (string.IsNullOrEmpty(rel)) return false;
+                int cut = rel.LastIndexOf('\\');
+                while (cut > 0)
+                {
+                    string parent = rel.Substring(0, cut);
+                    if (set.Contains(parent)) return true;
+                    cut = parent.LastIndexOf('\\');
+                }
+                return false;
+            }
+        }
     }
 
     internal sealed class CompareResult
@@ -287,6 +318,8 @@ namespace FolderDiffCopy
                 return result;
             }
 
+            HoldBackIncomplete(result.Jobs, status);
+
             if (writeFolders)
             {
                 result.LeftoversRemoved += RemoveLeftovers(folderB, leftoversB);
@@ -335,6 +368,22 @@ namespace FolderDiffCopy
             return job;
         }
 
+        // A file is not copied into a folder whose listing failed or stopped part way: the
+        // scan may have missed a newer copy there, and copying would replace it.
+        internal static void HoldBackIncomplete(List<FileJob> jobs, ScanStatus status)
+        {
+            if (jobs == null || status == null) return;
+            foreach (FileJob job in jobs)
+            {
+                if (job.State == FileJob.Failed) continue;
+                bool toA = job.Way == 2;
+                if (!status.IsIncomplete(toA, job.RelativePath)) continue;
+                job.State = FileJob.Failed;
+                job.Error = (toA ? "Folder A" : "Folder B")
+                    + " could not be fully read here, so this file was not copied in case it would replace a newer one.";
+            }
+        }
+
         static void CreateMissingDirs(HashSet<string> sourceDirs, HashSet<string> destDirs, Dictionary<string, FileMeta> destFiles, string destRoot, ScanStatus status, CompareResult result, string blockedMessage)
         {
             foreach (string dir in sourceDirs)
@@ -370,7 +419,29 @@ namespace FolderDiffCopy
         // The temporary name a copy is written under until it is complete.
         public static string TempPathFor(string destPath)
         {
-            return destPath + TempSuffix;
+            int cut = destPath.LastIndexOf('\\');
+            string name = destPath.Substring(cut + 1);
+            if (name.Length + TempSuffix.Length <= MaxNameLength)
+                return destPath + TempSuffix;
+            // A name this long would pass the file system's 255 character limit with the
+            // suffix added, so the temporary name keeps the start of the name and a short
+            // hash of the whole name instead.
+            string hash = ShortHash(name);
+            int keep = MaxNameLength - TempSuffix.Length - hash.Length - 1;
+            return destPath.Substring(0, cut + 1) + name.Substring(0, keep) + "~" + hash + TempSuffix;
+        }
+
+        const int MaxNameLength = 255;
+
+        static string ShortHash(string text)
+        {
+            uint hash = 2166136261;
+            foreach (char c in text.ToUpperInvariant())
+            {
+                hash ^= c;
+                hash *= 16777619;
+            }
+            return hash.ToString("x8");
         }
 
         // An unfinished copy left by an earlier run is named exactly "<name>.fdc-partial". It
@@ -399,8 +470,29 @@ namespace FolderDiffCopy
             if (original.EndsWith("\\")) return false;
             if (otherSide.ContainsKey(rel)) return false;
             FileMeta source;
-            if (!otherSide.TryGetValue(original, out source)) return false;
+            if (!otherSide.TryGetValue(original, out source)
+                && !FindLongNameSource(rel, otherSide, out source))
+                return false;
             return meta.Size <= source.Size;
+        }
+
+        // A temporary name for a very long file name is shortened (see TempPathFor), so its
+        // original is found by working the temporary name out for each candidate.
+        static bool FindLongNameSource(string rel, Dictionary<string, FileMeta> otherSide, out FileMeta source)
+        {
+            source = new FileMeta();
+            string name = rel.Substring(rel.LastIndexOf('\\') + 1);
+            if (name.Length != MaxNameLength) return false;
+            foreach (KeyValuePair<string, FileMeta> pair in otherSide)
+            {
+                if (pair.Key.Length < MaxNameLength - TempSuffix.Length) continue;
+                if (string.Equals(TempPathFor(pair.Key), rel, StringComparison.OrdinalIgnoreCase))
+                {
+                    source = pair.Value;
+                    return true;
+                }
+            }
+            return false;
         }
 
         static int RemoveLeftovers(string root, List<string> leftovers)
@@ -465,6 +557,7 @@ namespace FolderDiffCopy
                     if (relDir.Length == 0 && (err == 2 || err == 3))
                         throw new DirectoryNotFoundException("The folder does not exist: " + root);
                     NoteProblem(status, err);
+                    status.MarkIncomplete(countAsA, relDir);
                     continue;
                 }
                 try
@@ -476,9 +569,8 @@ namespace FolderDiffCopy
                         if (!string.IsNullOrEmpty(name) && name != "." && name != "..")
                         {
                             bool isDir = (data.Attributes & 0x10) != 0;
-                            bool reparse = (data.Attributes & 0x400) != 0;
                             string rel = relDir.Length == 0 ? name : relDir + "\\" + name;
-                            if (reparse)
+                            if (IsLink(data.Attributes, data.Reserved0))
                             {
                                 status.Links++;
                             }
@@ -501,7 +593,10 @@ namespace FolderDiffCopy
                         {
                             int err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
                             if (err != 0 && err != 18)
+                            {
                                 NoteProblem(status, err);
+                                status.MarkIncomplete(countAsA, relDir);
+                            }
                             break;
                         }
                     }
@@ -511,6 +606,15 @@ namespace FolderDiffCopy
                     find.Dispose();
                 }
             }
+        }
+
+        // Symbolic links, junctions and other reparse points that point somewhere else
+        // ("name surrogates") are skipped. Other reparse points, such as deduplicated,
+        // compressed or cloud-synced files, are ordinary files and folders and are copied.
+        internal static bool IsLink(uint attributes, uint reparseTag)
+        {
+            if ((attributes & 0x400) == 0) return false;
+            return (reparseTag & 0x20000000) != 0;
         }
 
         static void NoteProblem(ScanStatus status, int err)
@@ -618,6 +722,7 @@ namespace FolderDiffCopy
             if (parallelism < 1) parallelism = 1;
             if (parallelism > 32) parallelism = 32;
             if (OneAtATime) parallelism = 1;
+            EnsureThreads(parallelism);
             lock (gate)
             {
                 desired = parallelism;
@@ -636,6 +741,7 @@ namespace FolderDiffCopy
             if (parallelism < 1) parallelism = 1;
             if (parallelism > 32) parallelism = 32;
             if (OneAtATime) parallelism = 1;
+            EnsureThreads(parallelism);
             bool pump = false;
             lock (gate)
             {
@@ -643,6 +749,17 @@ namespace FolderDiffCopy
                 pump = started && !IsFinished && !cancel;
             }
             if (pump) Pump();
+        }
+
+        // Copies run on the thread pool, which only adds threads past the processor count
+        // slowly. Raise its floor so a high parallelization starts all its copies at once.
+        static void EnsureThreads(int parallelism)
+        {
+            int workers;
+            int io;
+            ThreadPool.GetMinThreads(out workers, out io);
+            int want = parallelism + 2;
+            if (workers < want) ThreadPool.SetMinThreads(want, io);
         }
 
         public void Cancel()
@@ -912,8 +1029,10 @@ namespace FolderDiffCopy
                 }
                 if (cancel) return CopyOutcome.Cancelled;
                 // Write out the last buffered bytes first, so setting the times is the final
-                // change to the file and no later write can move its modified time.
-                output.Flush();
+                // change to the file and no later write can move its modified time. Flush to
+                // the disk itself too, so a power cut or a pulled drive after the rename can't
+                // leave an unfinished file under the real name.
+                output.Flush(true);
                 if (!Native.ApplyTimes(output.SafeFileHandle, source.Created, source.Accessed, source.Written))
                     throw new IOException("Could not keep the modified time of " + job.RelativePath + ".");
                 output.Dispose();

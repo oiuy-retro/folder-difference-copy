@@ -102,6 +102,10 @@ namespace FolderDiffCopy
                 failed += Check(log, "phone real name is only kept when it is the new copy", delegate { TestPhoneNewCopyRules(); });
                 failed += Check(log, "phone folder file probe", delegate { TestPhoneProbeFile(root); });
                 failed += Check(log, "phone shell item alive check", delegate { TestPhoneAlive(); });
+                failed += Check(log, "only real links are skipped", delegate { TestLinkTags(); });
+                failed += Check(log, "very long file names", delegate { TestLongName(root); });
+                failed += Check(log, "no copy into a folder that was not fully read", delegate { TestIncompleteHoldBack(); });
+                failed += Check(log, "phone leftovers need their original", delegate { TestPhoneLeftoverRules(); });
             }
             finally
             {
@@ -1269,6 +1273,114 @@ namespace FolderDiffCopy
             Need(File.ReadAllText(Path.Combine(b, "tiny.txt")) == "t", "tiny not copied");
             Need(File.ReadAllText(Path.Combine(b, "tiny.txt.fdc-partial")) == "bigger than the file it would be a copy of", "copying tiny.txt overwrote the user's tiny.txt.fdc-partial");
             Need(Directory.GetFiles(b, "*.fdc-partial", SearchOption.AllDirectories).Length == 3, "temporary files left behind");
+        }
+
+        static void TestLinkTags()
+        {
+            const uint Reparse = 0x400;
+            const uint Folder = 0x10;
+            Need(Diff.IsLink(Reparse, 0xA000000C), "symbolic link not skipped");
+            Need(Diff.IsLink(Reparse | Folder, 0xA0000003), "junction not skipped");
+            Need(!Diff.IsLink(Reparse, 0x80000013), "deduplicated file skipped");
+            Need(!Diff.IsLink(Reparse, 0x9000001A), "cloud file skipped");
+            Need(!Diff.IsLink(Reparse | Folder, 0x9000701A), "cloud folder skipped");
+            Need(!Diff.IsLink(Reparse, 0x80000017), "compressed file skipped");
+            Need(!Diff.IsLink(0x20, 0xA000000C), "a plain file with a stale tag skipped");
+        }
+
+        static void TestLongName(string root)
+        {
+            string a = Path.Combine(root, "name-a");
+            string b = Path.Combine(root, "name-b");
+            string name = new string('n', 246) + ".txt";
+            string temp = Diff.TempPathFor(Path.Combine(b, name));
+            string tempName = Path.GetFileName(temp);
+            Need(tempName.Length <= 255, "temporary name is " + tempName.Length + " characters");
+            Need(tempName.EndsWith(Diff.TempSuffix), "temporary name lost its suffix");
+            Need(temp == Diff.TempPathFor(Path.Combine(b, name)), "temporary name is not stable");
+            Need(Diff.TempPathFor(Path.Combine(b, "short.txt")) == Path.Combine(b, "short.txt") + Diff.TempSuffix, "short names changed");
+
+            var other = new Dictionary<string, FileMeta>(StringComparer.OrdinalIgnoreCase);
+            FileMeta source = new FileMeta();
+            source.Size = 10;
+            other["sub\\" + name] = source;
+            FileMeta half = new FileMeta();
+            half.Size = 4;
+            string leftover = "sub\\" + Path.GetFileName(Diff.TempPathFor("sub\\" + name));
+            Need(Diff.IsLeftover(leftover, half, other), "shortened leftover not recognised");
+
+            Native.EnsureDirectory(Native.ToExtended(a));
+            Native.EnsureDirectory(Native.ToExtended(b));
+            Native.WriteAllBytes(Native.ToExtended(Path.Combine(a, name)), Encoding.UTF8.GetBytes("long-name-ok"));
+            CompareResult result = Diff.Compare(a, b, new ScanStatus());
+            Need(result.Jobs.Count == 1, "long name jobs " + result.Jobs.Count);
+            CopySession session = new CopySession();
+            session.SetJobs(result.Jobs);
+            session.Start(1);
+            Wait(session, 20000);
+            Need(result.Jobs[0].State == FileJob.Done, "long name not copied: " + result.Jobs[0].Error);
+            Need(Native.Fnv(Native.ToExtended(Path.Combine(a, name))) == Native.Fnv(Native.ToExtended(Path.Combine(b, name))), "long name checksum");
+        }
+
+        static void TestIncompleteHoldBack()
+        {
+            var status = new ScanStatus();
+            status.MarkIncomplete(false, "Photos\\2024");
+            FileJob inside = Named("Photos\\2024\\a.jpg");
+            FileJob deeper = Named("Photos\\2024\\May\\b.jpg");
+            FileJob beside = Named("Photos\\c.jpg");
+            FileJob similar = Named("Photos\\2024-old\\d.jpg");
+            FileJob towardA = Named("Photos\\2024\\e.jpg");
+            towardA.Way = 2;
+            var jobs = new List<FileJob> { inside, deeper, beside, similar, towardA };
+            Diff.HoldBackIncomplete(jobs, status);
+            Need(inside.State == FileJob.Failed && !string.IsNullOrEmpty(inside.Error), "copied into a folder of B that was not fully read");
+            Need(deeper.State == FileJob.Failed, "copied below a folder of B that was not fully read");
+            Need(beside.State == FileJob.Waiting, "held back a file beside that folder");
+            Need(similar.State == FileJob.Waiting, "held back a folder with a similar name");
+            Need(towardA.State == FileJob.Waiting, "held back a copy toward A");
+
+            var whole = new ScanStatus();
+            whole.MarkIncomplete(true, "");
+            FileJob toA = Named("x.txt");
+            toA.Way = 2;
+            FileJob toB = Named("y.txt");
+            toB.Way = 1;
+            Diff.HoldBackIncomplete(new List<FileJob> { toA, toB }, whole);
+            Need(toA.State == FileJob.Failed, "copied into A when A could not be read");
+            Need(toB.State == FileJob.Waiting, "held back a copy toward B");
+        }
+
+        static void TestPhoneLeftoverRules()
+        {
+            var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var files = new Dictionary<string, PhoneEntry>(StringComparer.OrdinalIgnoreCase);
+            var phone = new Dictionary<string, PhoneEntry>(StringComparer.OrdinalIgnoreCase);
+            dirs.Add("Music");
+            dirs.Add("Music\\song.mp3.fdc-dir");
+            files["Music\\song.mp3.fdc-dir\\song.mp3"] = Entry(5, 0);
+            phone["Music\\song.mp3"] = Entry(9, 0);
+            dirs.Add("Mine.fdc-dir");
+            files["Mine.fdc-dir\\notes.txt"] = Entry(3, 0);
+            dirs.Add("clip.mp4.fdc-dir");
+            files["clip.mp4.fdc-dir\\clip.mp4"] = Entry(3, 0);
+            files["clip.mp4.fdc-dir\\other.txt"] = Entry(3, 0);
+            phone["clip.mp4"] = Entry(9, 0);
+
+            List<string> found = PhoneDiff.TakeFolderLeftovers(dirs, files, phone);
+            Need(found.Count == 1 && found[0] == "Music\\song.mp3.fdc-dir", "folder leftovers " + string.Join(", ", found.ToArray()));
+            Need(!dirs.Contains("Music\\song.mp3.fdc-dir"), "leftover folder still listed");
+            Need(!files.ContainsKey("Music\\song.mp3.fdc-dir\\song.mp3"), "half copy still listed");
+            Need(dirs.Contains("Mine.fdc-dir") && files.ContainsKey("Mine.fdc-dir\\notes.txt"), "the user's own folder was taken");
+            Need(dirs.Contains("clip.mp4.fdc-dir"), "a folder holding other files was taken");
+
+            PhoneTree tree = new PhoneTree();
+            tree.Leftovers.Add("Music\\song.mp3.fdc-part");
+            tree.Leftovers.Add("own.fdc-part");
+            var pc = new Dictionary<string, PhoneEntry>(StringComparer.OrdinalIgnoreCase);
+            pc["Music\\song.mp3"] = Entry(9, 0);
+            PhoneDiff.KeepMatchingLeftovers(tree, pc);
+            Need(tree.Leftovers.Count == 1 && tree.Leftovers[0] == "Music\\song.mp3.fdc-part", "phone leftovers " + string.Join(", ", tree.Leftovers.ToArray()));
         }
 
         static void TestBothWaysLeftovers(string root)
