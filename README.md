@@ -14,7 +14,10 @@ A built copy is [`Folder.Difference.Copy.exe`](https://github.com/oiuy-retro/fol
 - Copy order can be folder order, smallest first, largest first, or large beside small, where each large file is copied alongside small ones.
 - Drive profiles set the parallelization and copy order to suit the drives you're copying between, such as hard drive to solid-state drive or the same solid-state drive.
 - Start at schedules the copy to begin at a chosen future date and time. Stop cancels the scheduled copy.
-- Long paths (`\\?\`) are enabled.
+- Long paths (`\\?\`) are enabled. Very long file names (over 243 characters) get a shortened temporary name while they copy.
+- Symbolic links and junctions are skipped. Other files Windows marks specially, such as deduplicated or OneDrive files, are copied like any other file. A OneDrive file that is only online may be downloaded to be copied.
+- If part of a folder can't be read (for example access is denied, or a network share drops out during the scan), nothing is copied into that folder in that run, so a newer file the scan missed is never replaced. Those files show as not copied, with the reason.
+- Each file is written as `<name>.fdc-partial`, flushed to the disk, and then renamed, so a file with its real name is complete even after a power cut or a pulled drive.
 - Cancel removes leftover `.fdc-partial` files. Unfinished `.fdc-partial` files left by an interrupted run are skipped and removed at the start of the next copy.
 - Android phones and other devices that show up in Explorer (MTP) can be Folder A or Folder B. See [Phones](#phones).
 
@@ -25,8 +28,9 @@ Plug the phone in with USB, unlock it, and set its USB mode to **File transfer**
 - Either side can be the phone: PC to phone, phone to PC, or **Copy both ways**. Only one side can be a phone.
 - Phones take one file at a time over USB, so the app copies one file at a time whenever a phone is involved. Parallelization is greyed out at 1 for the phone profiles (Hard drive to phone, Solid-state drive to phone, Phone to hard drive, Phone to solid-state drive) and whenever either folder is on a phone.
 - **Comparing:** phones report modified times loosely (rounded, shifted by time zones, or set to the time of the copy), so a file counts as unchanged when its size matches. A file that changed but kept exactly the same size is not copied again. With **Copy both ways**, a file whose size differs is copied from the side whose modified time is more than an hour newer; otherwise Folder A wins.
-- **Unfinished files:** files are sent to the phone as `<name>.fdc-part` and renamed to the real name when the last byte arrives, so a file with its real name is always complete. If the phone refuses renames, the file is written under its real name and deleted right away if the copy fails. At the start of each run, leftover `.fdc-part` files in the phone folder are deleted and those files are copied again.
-- Phone to PC uses the same `.fdc-partial` file on the PC and gives the PC file the phone's modified time.
+- **Unfinished files:** files are sent to the phone as `<name>.fdc-part` and renamed to the real name when the last byte arrives, so a file with its real name is always complete. If the phone refuses renames, the file is written under its real name and deleted right away if the copy fails. At the start of each run, leftover `.fdc-part` files in the phone folder are deleted when the PC still has the original, and those files are copied again. Other files on the phone that end in `.fdc-part` are left alone.
+- Phone to PC copies each file into a `<name>.fdc-dir` folder beside it, gives it the phone's modified time, and then moves it into place. A leftover `.fdc-dir` folder from an interrupted run is removed at the start of the next copy.
+- If the phone folder can't be fully listed, nothing is copied onto the phone in that run, so a file the scan missed is never replaced.
 - If the phone is locked, not in File transfer mode, or unplugged, the copy stops with a message that says so. Plug it back in, unlock it, and run the copy again.
 
 ## Run
